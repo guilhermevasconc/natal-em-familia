@@ -588,7 +588,20 @@ function renderControle() {
   $("#btnPares").textContent = estado.mostrarPares ? "🙈 Esconder emparelhamentos" : "👀 Mostrar emparelhamentos";
   $("#avisoPares").classList.toggle("oculto", !estado.mostrarPares);
 
-  const texto = `🎄 ${s.titulo}\nDescubra quem você tirou no amigo secreto da família: ${linkDoSite()}`;
+  const texto = [
+    `🎄 ${s.titulo}`,
+    "Descubra quem você tirou no amigo secreto da família!",
+    "",
+    "📜 Instruções:",
+    "",
+    `1️⃣ Entre no link: ${linkDoSite()}`,
+    "",
+    "2️⃣ Selecione seu nome e confirme que é você",
+    "",
+    "3️⃣ Descubra quem você tirou",
+    "",
+    "4️⃣ Guarde segredo"
+  ].join("\n");
   $("#btnWhats").href = `https://wa.me/?text=${encodeURIComponent(texto)}`;
 
   $("#listaControle").innerHTML = ordenarNomes(s.participantes).map((p) => {
@@ -790,6 +803,13 @@ button { cursor: pointer; }
 .marca.meu { font-size: 13px; font-weight: 700; color: var(--verde); background: #dff1e6; padding: 5px 10px; border-radius: 999px; }
 #progresso { margin: 14px 0 0; }
 
+/* Centralização: título do sorteio, "Quem é você?" e confirmação */
+#comSorteio .cartao h2,
+#comSorteio .cartao > p { text-align: center; }
+#comSorteio .cartao h3 { justify-content: center; }
+#comSorteio .detalhes > div { text-align: center; }
+#modalConfirmar .modal-caixa { text-align: center; }
+
 /* Resultado */
 .resultado .ola { font-size: 22px; margin: 4px 0 2px; }
 .roleta {
@@ -799,7 +819,7 @@ button { cursor: pointer; }
   transition: background .3s, color .3s, border-color .3s;
 }
 .roleta.revelado {
-  background: linear-gradient(135deg, var(--vermelho), var(--vermelho-escuro));
+  background: linear-gradient(135deg, var(--verde), var(--verde-escuro));
   border: 2px solid var(--dourado); color: #fff;
   animation: estourar .5s cubic-bezier(.2, 1.6, .4, 1);
 }
@@ -999,7 +1019,7 @@ input:focus { outline: none; border-color: var(--verde); box-shadow: 0 0 0 3px r
           <div><span>Troca de presentes</span><strong id="resData"></strong></div>
           <div><span>Valor do presente</span><strong id="resOrcamento"></strong></div>
         </div>
-        <p class="aviso">🤫 Guarde segredo! Se precisar lembrar, tire um print.<br>Esse nome agora só abre neste aparelho.</p>
+        <p class="aviso">🤫 Guarde segredo! Se precisar lembrar, tire um print.<br>Esse nome agora só abre no seu aparelho.</p>
       </div>
       <button id="btnVoltar" class="btn btn-claro btn-bloco" type="button">Voltar para a lista</button>
     </div>
@@ -1065,7 +1085,7 @@ input:focus { outline: none; border-color: var(--verde); box-shadow: 0 0 0 3px r
 <div id="modalConfirmar" class="modal" role="dialog" aria-modal="true">
   <div class="modal-caixa">
     <h3>Confirme que é você</h3>
-    <p>Depois de aberto, esse nome só poderá ser visto neste aparelho. Se você abrir o nome de outra pessoa, o sorteio terá que ser refeito.</p>
+    <p>Depois de aberto, esse nome só poderá ser visto no seu aparelho. Se você abrir o nome de outra pessoa, o sorteio terá que ser refeito.</p>
     <button id="btnEuSou" class="btn btn-verde btn-g" type="button">Eu sou <span id="confirmarNome"></span></button>
     <button class="link-voltar" type="button" data-fechar>Voltar</button>
   </div>
