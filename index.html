@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d2b22">
+<title>Amigo Secreto em Família</title>
+<meta name="description" content="Descubra quem você tirou no amigo secreto da família.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎄</text></svg>">
+
+<!-- =====================================================================
+     1) JAVASCRIPT
+     ===================================================================== -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {
+  getFirestore, doc, getDoc, setDoc, deleteDoc, getDocs, collection,
+  onSnapshot, runTransaction, writeBatch, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+/* ---------------------------------------------------------------------
+   CONFIGURAÇÃO DO FIREBASE
+   Cole aqui os dados do seu projeto (Console do Firebase >
+   Configurações do projeto > Seus apps > App da Web).
+   --------------------------------------------------------------------- */
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyDTvwWI1a2rUWs-Xl-8L7lA_xVsbbEBK2Q",
+    authDomain: "natal-em-familia-41883.firebaseapp.com",
+    projectId: "natal-em-familia-41883",
+    storageBucket: "natal-em-familia-41883.firebasestorage.app",
+    messagingSenderId: "1016089392556",
+    appId: "1:1016089392556:web:fae8dde99a64fce6f0b609"
+  };
+
+/* ---------------------------------------------------------------------
+   ESTRUTURA NO FIRESTORE
+   config/admin      { senha }                      -> criado à mão, ninguém lê
+   admins/{uid}      { senha }                      -> sessão do organizador
+   rascunho/atual    { participantes, exclusoes... } -> configuração do organizador
+   sorteio/atual     { titulo, ano, orcamento, participantes }  -> público
+   status/{id}       { visto, dono }                -> quem já abriu (público)
+   pares/{id}        { de, para }                   -> só o dono ou o organizador
+   --------------------------------------------------------------------- */
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => document.querySelectorAll(s);
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const novoId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const moeda = (v) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const ordenarNomes = (lista) => [...lista].sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+const embaralhar = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function anoPadrao() {
+  const h = new Date();
+  return (h.getMonth() === 11 && h.getDate() > 25) ? h.getFullYear() + 1 : h.getFullYear();
+}
+function dataNatal(ano) {
+  const d = new Date(Number(ano), 11, 24);
+  const semana = d.toLocaleDateString("pt-BR", { weekday: "long" });
+  return `24 de dezembro de ${ano} (${semana})`;
+}
+function tituloDe(r) { return (r.titulo || "").trim() || `Amigo Secreto ${r.ano}`; }
+
+const estado = {
+  uid: null,
+  iniciado: false,
+  sorteio: null,
+  status: {},
+  pares: {},
+  admin: false,
+  rascunho: null,
+  abertoExc: null,
+  mostrarPares: false,
+  selecionado: null,
+  ocupado: false,
+  pendente: false,
+  unsubPares: null
+};
+
+/* ============================ TELAS / MODAIS ============================ */
+let telaAtual = "carregando";
+function mostrarTela(nome) {
+  $$(".tela").forEach((t) => t.classList.toggle("ativa", t.id === `tela-${nome}`));
+  telaAtual = nome;
+  window.scrollTo({ top: 0, behavior: reduzMovimento ? "auto" : "smooth" });
+}
+function abrirModal(id) {
+  $(id).classList.add("aberto");
+  const campo = $(id).querySelector("input");
+  if (campo) setTimeout(() => campo.focus(), 80);
+}
+function fecharModal(id) {
+  const m = $(id);
+  m.classList.remove("aberto");
+  const cb = m._aoFechar; m._aoFechar = null;
+  if (cb) cb();
+}
+$$(".modal").forEach((m) => m.addEventListener("click", (e) => {
+  if (e.target === m || e.target.closest("[data-fechar]")) fecharModal("#" + m.id);
+}));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $$(".modal.aberto").forEach((m) => fecharModal("#" + m.id));
+});
+
+function confirmar(texto, rotuloOk = "Confirmar") {
+  return new Promise((resolve) => {
+    const m = $("#modalPergunta");
+    $("#perguntaTexto").innerHTML = texto;
+    $("#perguntaOk").textContent = rotuloOk;
+    m._aoFechar = () => resolve(false);
+    $("#perguntaOk").onclick = () => { m._aoFechar = null; fecharModal("#modalPergunta"); resolve(true); };
+    abrirModal("#modalPergunta");
+  });
+}
+
+let toastTimer;
+function toast(msg, tipo = "") {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = `toast mostrar ${tipo}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = "toast"), 3200);
+}
+function erroFatal(msg) { $("#msgErro").innerHTML = msg; mostrarTela("erro"); }
+
+/* ============================ INÍCIO ============================ */
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+if (firebaseConfig.apiKey.startsWith("COLE")) {
+  erroFatal("Falta configurar o Firebase.<br><span class='suave'>Cole os dados do seu projeto no início do código.</span>");
+} else {
+  onAuthStateChanged(auth, (user) => {
+    if (user && !estado.iniciado) { estado.uid = user.uid; estado.iniciado = true; escutarDados(); }
+  });
+  signInAnonymously(auth).catch((e) => {
+    console.error(e);
+    erroFatal(`Não foi possível conectar.<br><span class='suave'>Verifique se o login <strong>Anônimo</strong> está ativado no Firebase Authentication.<br><small>Código: ${esc(e.code || e.message)}</small></span>`);
+  });
+}
+
+function escutarDados() {
+  onSnapshot(doc(db, "sorteio", "atual"), (snap) => {
+    estado.sorteio = snap.exists() ? snap.data() : null;
+    atualizarTudo();
+  }, (e) => { console.error(e); erroFatal("Não foi possível carregar o sorteio.<br><span class='suave'>Confira as regras do Firestore.</span>"); });
+
+  onSnapshot(collection(db, "status"), (qs) => {
+    estado.status = {};
+    qs.forEach((d) => (estado.status[d.id] = d.data()));
+    atualizarTudo();
+  }, (e) => console.error(e));
+}
+
+function atualizarTudo() {
+  if (telaAtual === "carregando") mostrarTela("publico");
+  renderPublico();
+  if (estado.admin) renderControle();
+}
+
+/* ============================ TELA PÚBLICA ============================ */
+function renderPublico() {
+  const s = estado.sorteio;
+  const tem = !!(s && s.participantes && s.participantes.length);
+  $("#semSorteio").classList.toggle("oculto", tem);
+  $("#comSorteio").classList.toggle("oculto", !tem);
+  if (!tem) return;
+
+  $("#tituloSorteio").textContent = s.titulo;
+  $("#dataSorteio").textContent = dataNatal(s.ano);
+  $("#orcamentoSorteio").textContent = moeda(s.orcamento);
+
+  let vistos = 0;
+  $("#listaNomes").innerHTML = ordenarNomes(s.participantes).map((p) => {
+    const st = estado.status[p.id] || {};
+    const meu = st.visto && st.dono === estado.uid;
+    const bloqueado = st.visto && !meu;
+    if (st.visto) vistos++;
+    const marca = meu
+      ? `<span class="marca meu">✓ Você</span>`
+      : bloqueado ? `<span class="marca ok" title="Já descobriu">✓</span>` : `<span class="seta">›</span>`;
+    return `<li><button class="nome-item ${bloqueado ? "visto" : ""} ${meu ? "meu" : ""}" data-id="${esc(p.id)}" ${bloqueado ? "disabled" : ""}>
+      <span>${esc(p.nome)}</span>${marca}</button></li>`;
+  }).join("");
+
+  $("#progresso").textContent = `${vistos} de ${s.participantes.length} já descobriram`;
+}
+
+$("#listaNomes").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-id]");
+  if (!b || b.disabled || estado.ocupado) return;
+  const p = estado.sorteio.participantes.find((x) => x.id === b.dataset.id);
+  if (!p) return;
+  const st = estado.status[p.id] || {};
+  if (st.visto && st.dono === estado.uid) return revelar(p);
+  estado.selecionado = p;
+  $("#confirmarNome").textContent = p.nome;
+  abrirModal("#modalConfirmar");
+});
+
+$("#btnEuSou").addEventListener("click", () => {
+  fecharModal("#modalConfirmar");
+  if (estado.selecionado) revelar(estado.selecionado);
+});
+
+async function revelar(p) {
+  if (estado.ocupado) return;
+  estado.ocupado = true;
+  const ref = doc(db, "status", p.id);
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error("inexistente");
+      const d = snap.data();
+      if (d.visto && d.dono !== estado.uid) throw new Error("ja-visto");
+      if (!d.visto) tx.update(ref, { visto: true, dono: estado.uid, vistoEm: serverTimestamp() });
+    });
+    const par = await getDoc(doc(db, "pares", p.id));
+    if (!par.exists()) throw new Error("inexistente");
+    mostrarResultado(p.nome, par.data().para);
+  } catch (e) {
+    console.error(e);
+    if (e.message === "ja-visto" || e.code === "permission-denied") toast("Esse nome já foi aberto em outro aparelho. Fale com o organizador.", "erro");
+    else toast("Não foi possível abrir agora. Tente de novo.", "erro");
+  } finally {
+    estado.ocupado = false;
+  }
+}
+
+function mostrarResultado(nome, amigo) {
+  const s = estado.sorteio;
+  mostrarTela("resultado");
+  $("#resNome").textContent = nome;
+  $("#resData").textContent = dataNatal(s.ano);
+  $("#resOrcamento").textContent = moeda(s.orcamento);
+  const caixa = $("#roleta"), alvo = $("#resAmigo");
+  caixa.classList.remove("revelado");
+  $("#resDetalhes").classList.add("oculto");
+
+  const finalizar = () => {
+    alvo.textContent = amigo;
+    caixa.classList.add("revelado");
+    $("#resDetalhes").classList.remove("oculto");
+    if (!reduzMovimento) confete();
+  };
+  if (reduzMovimento) return finalizar();
+
+  const nomes = s.participantes.map((x) => x.nome).filter((n) => n !== nome);
+  let atraso = 45, total = 0;
+  const girar = () => {
+    alvo.textContent = nomes[Math.floor(Math.random() * nomes.length)];
+    total += atraso; atraso *= 1.1;
+    if (total < 2600) setTimeout(girar, atraso); else finalizar();
+  };
+  girar();
+}
+
+$("#btnVoltar").addEventListener("click", () => { renderPublico(); mostrarTela("publico"); });
+
+/* ============================ ACESSO DO ORGANIZADOR ============================ */
+let cliques = 0, cliqueTimer;
+$("#arvore").addEventListener("click", () => {
+  const arv = $("#arvore");
+  arv.classList.remove("balanca"); void arv.offsetWidth; arv.classList.add("balanca");
+  if (estado.admin) return;
+  cliques++;
+  clearTimeout(cliqueTimer);
+  cliqueTimer = setTimeout(() => (cliques = 0), 1500);
+  if (cliques >= 5) {
+    cliques = 0;
+    $("#erroSenha").textContent = "";
+    abrirModal("#modalSenha");
+  }
+});
+
+$("#formSenha").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const senha = $("#inputSenha").value;
+  if (!senha || !estado.uid) return;
+  const btn = $("#btnEntrar");
+  btn.disabled = true; btn.textContent = "Entrando...";
+  try {
+    await setDoc(doc(db, "admins", estado.uid), { senha, entrouEm: serverTimestamp() });
+    await abrirPainel();
+    $("#inputSenha").value = "";
+    fecharModal("#modalSenha");
+  } catch (err) {
+    console.error(err);
+    $("#erroSenha").textContent = err.code === "permission-denied" ? "Senha incorreta." : "Não foi possível entrar. Tente de novo.";
+    const caixa = $("#modalSenha .modal-caixa");
+    caixa.classList.remove("tremer"); void caixa.offsetWidth; caixa.classList.add("tremer");
+  } finally {
+    btn.disabled = false; btn.textContent = "Entrar";
+  }
+});
+
+async function abrirPainel() {
+  const base = { titulo: "", ano: anoPadrao(), orcamento: 100, participantes: [], exclusoes: {}, reciproca: true, evitarMutuo: false };
+  const snap = await getDoc(doc(db, "rascunho", "atual"));
+  let r;
+  if (snap.exists()) {
+    r = { ...base, ...snap.data() };
+  } else {
+    r = base;
+    if (estado.sorteio && estado.sorteio.participantes) {
+      r.participantes = estado.sorteio.participantes.map((p) => ({ id: p.id, nome: p.nome }));
+      r.orcamento = estado.sorteio.orcamento ?? 100;
+    }
+  }
+  // Reaproveitamento em anos seguintes: atualiza o ano automaticamente
+  if (Number(r.ano) < anoPadrao()) {
+    if (r.titulo === `Amigo Secreto ${r.ano}`) r.titulo = "";
+    r.ano = anoPadrao();
+  }
+  estado.rascunho = r;
+  estado.admin = true;
+  estado.abertoExc = null;
+  estado.mostrarPares = false;
+  estado.unsubPares = onSnapshot(collection(db, "pares"), (qs) => {
+    estado.pares = {};
+    qs.forEach((d) => (estado.pares[d.id] = d.data()));
+    renderControle();
+  }, (e) => console.warn(e));
+
+  preencherConfig();
+  renderOrg();
+  renderControle();
+  $("#statusSalvo").textContent = "";
+  mostrarTela("organizador");
+}
+
+async function sairOrganizador() {
+  if (estado.pendente) await salvarRascunho();
+  if (estado.unsubPares) estado.unsubPares();
+  estado.unsubPares = null;
+  estado.admin = false;
+  estado.pares = {};
+  try { await deleteDoc(doc(db, "admins", estado.uid)); } catch (e) { console.warn(e); }
+  renderPublico();
+  mostrarTela("publico");
+}
+$("#btnSair").addEventListener("click", sairOrganizador);
+
+/* ============================ PAINEL: CONFIGURAÇÕES ============================ */
+function preencherConfig() {
+  const r = estado.rascunho;
+  $("#cfgTitulo").value = r.titulo || "";
+  $("#cfgTitulo").placeholder = `Amigo Secreto ${r.ano}`;
+  $("#cfgAno").value = r.ano;
+  $("#cfgOrcamento").value = r.orcamento;
+  $("#cfgReciproca").checked = !!r.reciproca;
+  $("#cfgMutuo").checked = !!r.evitarMutuo;
+  $("#cfgDataTexto").textContent = dataNatal(r.ano);
+}
+
+$("#cfgTitulo").addEventListener("input", (e) => { estado.rascunho.titulo = e.target.value; agendarSalvar(); });
+$("#cfgAno").addEventListener("input", (e) => {
+  const ano = parseInt(e.target.value, 10);
+  if (!ano || ano < 2000 || ano > 2999) return;
+  estado.rascunho.ano = ano;
+  $("#cfgDataTexto").textContent = dataNatal(ano);
+  $("#cfgTitulo").placeholder = `Amigo Secreto ${ano}`;
+  agendarSalvar();
+});
+$("#cfgOrcamento").addEventListener("input", (e) => { estado.rascunho.orcamento = Math.max(0, Number(e.target.value) || 0); agendarSalvar(); });
+$("#cfgReciproca").addEventListener("change", (e) => { estado.rascunho.reciproca = e.target.checked; agendarSalvar(); });
+$("#cfgMutuo").addEventListener("change", (e) => { estado.rascunho.evitarMutuo = e.target.checked; agendarSalvar(); });
+
+let salvarTimer;
+function agendarSalvar() {
+  estado.pendente = true;
+  $("#statusSalvo").textContent = "Salvando...";
+  clearTimeout(salvarTimer);
+  salvarTimer = setTimeout(salvarRascunho, 700);
+}
+async function salvarRascunho() {
+  clearTimeout(salvarTimer);
+  const r = estado.rascunho;
+  try {
+    await setDoc(doc(db, "rascunho", "atual"), {
+      titulo: r.titulo || "",
+      ano: Number(r.ano),
+      orcamento: Number(r.orcamento) || 0,
+      participantes: r.participantes,
+      exclusoes: r.exclusoes,
+      reciproca: !!r.reciproca,
+      evitarMutuo: !!r.evitarMutuo
+    });
+    estado.pendente = false;
+    $("#statusSalvo").textContent = "✓ Alterações salvas";
+  } catch (e) {
+    console.error(e);
+    $("#statusSalvo").textContent = "⚠ Não foi possível salvar";
+  }
+}
+
+/* ============================ PAINEL: PARTICIPANTES E EXCLUSÕES ============================ */
+function renderOrg() {
+  const r = estado.rascunho;
+  $("#contParticipantes").textContent = r.participantes.length;
+  const ul = $("#listaOrg");
+  if (!r.participantes.length) {
+    ul.innerHTML = `<li class="vazio">Nenhum participante ainda.</li>`;
+    return;
+  }
+  ul.innerHTML = r.participantes.map((p) => {
+    const exc = r.exclusoes[p.id] || [];
+    const aberto = estado.abertoExc === p.id;
+    let chips = "";
+    if (aberto) {
+      const outros = ordenarNomes(r.participantes.filter((o) => o.id !== p.id));
+      chips = `<div class="chips">
+        <p class="pequeno suave"><strong>${esc(p.nome)}</strong> não pode tirar:</p>
+        <div class="chips-lista">${outros.map((o) => `<button class="chip ${exc.includes(o.id) ? "on" : ""}" data-acao="chip" data-de="${esc(p.id)}" data-para="${esc(o.id)}">${esc(o.nome)}</button>`).join("")}</div>
+      </div>`;
+    }
+    return `<li class="item-org ${aberto ? "aberto" : ""}">
+      <div class="item-topo">
+        <span class="nome">${esc(p.nome)}</span>
+        <button class="btn-mini ${exc.length ? "tem" : ""}" data-acao="exc" data-id="${esc(p.id)}">🚫 ${exc.length ? exc.length + " " : ""}${exc.length === 1 ? "exclusão" : "exclusões"}</button>
+        <button class="btn-x" data-acao="rem" data-id="${esc(p.id)}" aria-label="Remover ${esc(p.nome)}">×</button>
+      </div>${chips}
+    </li>`;
+  }).join("");
+}
+
+$("#formNome").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = $("#inputNome");
+  const nome = input.value.trim().replace(/\s+/g, " ");
+  if (!nome) return;
+  const r = estado.rascunho;
+  if (r.participantes.some((p) => p.nome.toLocaleLowerCase("pt-BR") === nome.toLocaleLowerCase("pt-BR"))) {
+    toast("Esse nome já está na lista. Use um nome diferente para cada pessoa.", "erro");
+    return;
+  }
+  r.participantes.push({ id: novoId(), nome });
+  input.value = "";
+  input.focus();
+  renderOrg();
+  agendarSalvar();
+});
+
+$("#listaOrg").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-acao]");
+  if (!b) return;
+  const r = estado.rascunho;
+  if (b.dataset.acao === "exc") {
+    estado.abertoExc = estado.abertoExc === b.dataset.id ? null : b.dataset.id;
+    renderOrg();
+  } else if (b.dataset.acao === "rem") {
+    const id = b.dataset.id;
+    r.participantes = r.participantes.filter((p) => p.id !== id);
+    delete r.exclusoes[id];
+    Object.keys(r.exclusoes).forEach((k) => (r.exclusoes[k] = r.exclusoes[k].filter((x) => x !== id)));
+    if (estado.abertoExc === id) estado.abertoExc = null;
+    renderOrg();
+    agendarSalvar();
+  } else if (b.dataset.acao === "chip") {
+    alternarExclusao(b.dataset.de, b.dataset.para);
+    renderOrg();
+    agendarSalvar();
+  }
+});
+
+function definirExclusao(de, para, ligar) {
+  const r = estado.rascunho;
+  const lista = new Set(r.exclusoes[de] || []);
+  ligar ? lista.add(para) : lista.delete(para);
+  if (lista.size) r.exclusoes[de] = [...lista]; else delete r.exclusoes[de];
+}
+function alternarExclusao(de, para) {
+  const r = estado.rascunho;
+  const ligar = !(r.exclusoes[de] || []).includes(para);
+  definirExclusao(de, para, ligar);
+  if (r.reciproca) definirExclusao(para, de, ligar);
+}
+
+/* ============================ PAINEL: SORTEIO ============================ */
+function sortear(ids, exclusoes, evitarMutuo) {
+  for (let tentativa = 0; tentativa < 60; tentativa++) {
+    const ordem = embaralhar([...ids]).sort((a, b) => (exclusoes[b]?.length || 0) - (exclusoes[a]?.length || 0));
+    const alvo = {};
+    const usados = new Set();
+    let passos = 0;
+    const buscar = (i) => {
+      if (++passos > 50000) return false;
+      if (i === ordem.length) return true;
+      const de = ordem[i];
+      const proibidos = exclusoes[de] || [];
+      const candidatos = embaralhar(ids.filter((c) =>
+        c !== de && !usados.has(c) && !proibidos.includes(c) && !(evitarMutuo && alvo[c] === de)
+      ));
+      for (const c of candidatos) {
+        alvo[de] = c; usados.add(c);
+        if (buscar(i + 1)) return true;
+        usados.delete(c); delete alvo[de];
+      }
+      return false;
+    };
+    if (buscar(0)) return alvo;
+  }
+  return null;
+}
+
+$("#btnSortear").addEventListener("click", async () => {
+  const r = estado.rascunho;
+  if (r.participantes.length < 3) return toast("Adicione pelo menos 3 participantes.", "erro");
+
+  const jaExiste = estado.sorteio && estado.sorteio.participantes && estado.sorteio.participantes.length;
+  const ok = await confirmar(
+    jaExiste
+      ? `Isso vai <strong>apagar o sorteio atual</strong> e fazer um novo com ${r.participantes.length} participantes. Todos terão que abrir o link de novo.<br><br>Deseja continuar?`
+      : `Realizar o sorteio com <strong>${r.participantes.length} participantes</strong>?`,
+    "Sortear"
+  );
+  if (!ok) return;
+
+  const ids = r.participantes.map((p) => p.id);
+  const resultado = sortear(ids, r.exclusoes, r.evitarMutuo);
+  if (!resultado) {
+    return toast(r.evitarMutuo
+      ? "Não foi possível sortear com essas regras. Remova algumas exclusões ou desmarque \"Evitar trocas mútuas\"."
+      : "Não foi possível sortear com essas exclusões. Remova algumas e tente de novo.", "erro");
+  }
+
+  const btn = $("#btnSortear");
+  btn.disabled = true; btn.textContent = "Sorteando...";
+  try {
+    const nomePor = Object.fromEntries(r.participantes.map((p) => [p.id, p.nome]));
+    const novos = new Set(ids);
+    const [antigosStatus, antigosPares] = await Promise.all([getDocs(collection(db, "status")), getDocs(collection(db, "pares"))]);
+    const batch = writeBatch(db);
+    antigosStatus.forEach((d) => { if (!novos.has(d.id)) batch.delete(d.ref); });
+    antigosPares.forEach((d) => { if (!novos.has(d.id)) batch.delete(d.ref); });
+
+    r.participantes.forEach((p) => {
+      batch.set(doc(db, "status", p.id), { visto: false, dono: null, vistoEm: null });
+      batch.set(doc(db, "pares", p.id), { de: p.nome, para: nomePor[resultado[p.id]], paraId: resultado[p.id] });
+    });
+    batch.set(doc(db, "sorteio", "atual"), {
+      titulo: tituloDe(r),
+      ano: Number(r.ano),
+      orcamento: Number(r.orcamento) || 0,
+      participantes: r.participantes.map((p) => ({ id: p.id, nome: p.nome })),
+      sorteadoEm: serverTimestamp()
+    });
+    batch.set(doc(db, "rascunho", "atual"), {
+      titulo: r.titulo || "", ano: Number(r.ano), orcamento: Number(r.orcamento) || 0,
+      participantes: r.participantes, exclusoes: r.exclusoes,
+      reciproca: !!r.reciproca, evitarMutuo: !!r.evitarMutuo
+    });
+    await batch.commit();
+    estado.pendente = false;
+    estado.mostrarPares = false;
+    $("#statusSalvo").textContent = "✓ Alterações salvas";
+    toast("Sorteio realizado! 🎉 Agora é só enviar o link.", "sucesso");
+    if (!reduzMovimento) confete();
+    setTimeout(() => $("#cartaoControle").scrollIntoView({ behavior: reduzMovimento ? "auto" : "smooth", block: "start" }), 300);
+  } catch (e) {
+    console.error(e);
+    toast("Não foi possível salvar o sorteio. Tente de novo.", "erro");
+  } finally {
+    btn.disabled = false; btn.textContent = "🎲 Realizar sorteio";
+  }
+});
+
+/* ============================ PAINEL: CONTROLE ============================ */
+function linkDoSite() { return location.origin + location.pathname; }
+
+function renderControle() {
+  if (!estado.admin) return;
+  const s = estado.sorteio;
+  const card = $("#cartaoControle");
+  const tem = !!(s && s.participantes && s.participantes.length);
+  card.classList.toggle("oculto", !tem);
+  if (!tem) return;
+
+  const total = s.participantes.length;
+  const vistos = s.participantes.filter((p) => estado.status[p.id]?.visto).length;
+  const quando = s.sorteadoEm?.toDate ? s.sorteadoEm.toDate().toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) : "agora";
+  $("#resumoControle").innerHTML = `<strong>${esc(s.titulo)}</strong> · sorteado em ${quando}<br><strong>${vistos}</strong> de <strong>${total}</strong> já descobriram.`;
+
+  $("#btnPares").textContent = estado.mostrarPares ? "🙈 Esconder emparelhamentos" : "👀 Mostrar emparelhamentos";
+  $("#avisoPares").classList.toggle("oculto", !estado.mostrarPares);
+
+  const texto = `🎄 ${s.titulo}\nDescubra quem você tirou no amigo secreto da família: ${linkDoSite()}`;
+  $("#btnWhats").href = `https://wa.me/?text=${encodeURIComponent(texto)}`;
+
+  $("#listaControle").innerHTML = ordenarNomes(s.participantes).map((p) => {
+    const st = estado.status[p.id] || {};
+    const par = estado.pares[p.id];
+    return `<li class="item-controle">
+      <div class="controle-nome">
+        <span class="nome">${esc(p.nome)}</span>
+        ${estado.mostrarPares ? `<span class="par">🎁 ${esc(par ? par.para : "...")}</span>` : ""}
+      </div>
+      <div class="controle-acoes">
+        ${st.visto
+          ? `<span class="tag ok">✓ Viu</span><button class="btn-mini" data-liberar="${esc(p.id)}" data-nome="${esc(p.nome)}">Liberar</button>`
+          : `<span class="tag">Pendente</span>`}
+      </div>
+    </li>`;
+  }).join("");
+}
+
+$("#listaControle").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-liberar]");
+  if (!b) return;
+  const ok = await confirmar(`Liberar <strong>${esc(b.dataset.nome)}</strong> para abrir de novo?<br><br>O nome volta a ficar disponível na lista e poderá ser aberto em qualquer aparelho.`, "Liberar");
+  if (!ok) return;
+  try {
+    await setDoc(doc(db, "status", b.dataset.liberar), { visto: false, dono: null, vistoEm: null });
+    toast(`${b.dataset.nome} foi liberado(a).`, "sucesso");
+  } catch (err) {
+    console.error(err);
+    toast("Não foi possível liberar. Tente de novo.", "erro");
+  }
+});
+
+$("#btnPares").addEventListener("click", () => { estado.mostrarPares = !estado.mostrarPares; renderControle(); });
+
+$("#btnCopiarLink").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(linkDoSite()); toast("Link copiado!", "sucesso"); }
+  catch { prompt("Copie o link:", linkDoSite()); }
+});
+
+/* ============================ EFEITOS ============================ */
+function confete() {
+  const c = $("#confete");
+  const ctx = c.getContext("2d");
+  c.width = innerWidth; c.height = innerHeight;
+  const cores = ["#c8312f", "#1f7a4d", "#e6b450", "#ffffff", "#e7768a"];
+  const pecas = Array.from({ length: 170 }, () => ({
+    x: innerWidth / 2 + (Math.random() - 0.5) * 160,
+    y: innerHeight * 0.38,
+    vx: (Math.random() - 0.5) * 14,
+    vy: -Math.random() * 13 - 4,
+    t: Math.random() * 7 + 5,
+    cor: cores[Math.floor(Math.random() * cores.length)],
+    rot: Math.random() * 6,
+    vr: (Math.random() - 0.5) * 0.35
+  }));
+  let quadros = 0;
+  (function animar() {
+    ctx.clearRect(0, 0, c.width, c.height);
+    pecas.forEach((p) => {
+      p.vy += 0.28; p.vx *= 0.99; p.x += p.vx; p.y += p.vy; p.rot += p.vr;
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+      ctx.fillStyle = p.cor; ctx.fillRect(-p.t / 2, -p.t / 4, p.t, p.t / 2);
+      ctx.restore();
+    });
+    if (++quadros < 240) requestAnimationFrame(animar);
+    else ctx.clearRect(0, 0, c.width, c.height);
+  })();
+}
+
+(function neve() {
+  if (reduzMovimento) return;
+  const area = $("#neve");
+  for (let i = 0; i < 28; i++) {
+    const f = document.createElement("span");
+    f.className = "floco";
+    f.textContent = Math.random() > 0.5 ? "❄" : "•";
+    f.style.left = Math.random() * 100 + "vw";
+    f.style.fontSize = (Math.random() * 10 + 8) + "px";
+    f.style.opacity = (Math.random() * 0.5 + 0.3).toFixed(2);
+    f.style.animationDuration = (Math.random() * 10 + 10) + "s";
+    f.style.animationDelay = (-Math.random() * 20) + "s";
+    f.style.setProperty("--desvio", (Math.random() * 80 - 40) + "px");
+    area.appendChild(f);
+  }
+})();
+</script>
+
+<!-- =====================================================================
+     2) CSS
+     ===================================================================== -->
+<style>
+@import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Inter:wght@400;500;600;700&display=swap");
+
+:root {
+  --fundo-1: #164534;
+  --fundo-2: #0a1f18;
+  --creme: #fffaf2;
+  --creme-2: #f6eee1;
+  --borda: #eadfcd;
+  --texto: #2b2420;
+  --suave: #7b6f65;
+  --verde: #1f7a4d;
+  --verde-escuro: #155a38;
+  --vermelho: #b8292b;
+  --vermelho-escuro: #951f22;
+  --dourado: #e6b450;
+  --raio: 18px;
+  --sombra: 0 18px 40px rgba(0, 0, 0, .28);
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 16px;
+  color: var(--texto);
+  background: radial-gradient(120% 80% at 50% 0%, var(--fundo-1) 0%, var(--fundo-2) 70%) fixed;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+
+.app { position: relative; z-index: 2; max-width: 540px; margin: 0 auto; padding: 32px 16px 64px; }
+.oculto { display: none !important; }
+.centro { text-align: center; }
+.suave { color: var(--suave); }
+.pequeno { font-size: 14px; }
+
+/* Cabeçalho */
+.topo { text-align: center; margin: 12px 0 28px; }
+.arvore {
+  display: inline-block; border: 0; background: none; padding: 0;
+  font-size: 76px; line-height: 1; cursor: default;
+  user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, .35));
+}
+.arvore:focus { outline: none; }
+.arvore.balanca { animation: balanca .45s ease; }
+@keyframes balanca { 25% { transform: rotate(-8deg) scale(1.05); } 60% { transform: rotate(6deg); } 100% { transform: none; } }
+.topo h1 {
+  margin: 14px 0 0;
+  font-family: "Fraunces", Georgia, serif;
+  font-weight: 700;
+  font-size: clamp(30px, 7.5vw, 44px);
+  line-height: 1.1;
+  color: #fff;
+  letter-spacing: -.01em;
+}
+.topo h1::after {
+  content: ""; display: block; width: 64px; height: 3px; margin: 16px auto 0;
+  border-radius: 3px; background: var(--dourado);
+}
+
+/* Telas */
+.tela { display: none; }
+.tela.ativa { display: block; animation: surgir .35s ease; }
+@keyframes surgir { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* Cartões */
+.cartao {
+  background: var(--creme);
+  border-radius: var(--raio);
+  box-shadow: var(--sombra);
+  padding: 22px 20px;
+  margin-bottom: 16px;
+}
+.cartao h2, .cartao h3 { margin: 0 0 6px; font-family: "Fraunces", Georgia, serif; font-weight: 700; }
+.cartao h2 { font-size: 24px; }
+.cartao h3 { font-size: 20px; display: flex; align-items: center; gap: 8px; }
+.cartao > p { margin: 0 0 14px; }
+.icone-grande { font-size: 52px; margin-bottom: 8px; }
+
+.detalhes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.detalhes > div { background: var(--creme-2); border-radius: 12px; padding: 12px 14px; }
+.detalhes span { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--suave); margin-bottom: 4px; font-weight: 600; }
+.detalhes strong { font-size: 15px; line-height: 1.3; }
+
+/* Lista pública */
+.lista-nomes { list-style: none; margin: 0; padding: 0; border: 1px solid var(--borda); border-radius: 14px; overflow: hidden; background: #fff; }
+.lista-nomes li + li { border-top: 1px solid var(--borda); }
+.nome-item {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 17px 18px; border: 0; background: #fff; text-align: left;
+  font-size: 19px; font-weight: 500; transition: background .15s;
+}
+.nome-item:hover:not(:disabled) { background: #fbf5ea; }
+.nome-item:active:not(:disabled) { background: #f4ead9; }
+.nome-item.visto { color: #b3a89d; cursor: not-allowed; }
+.nome-item.meu { background: #f1f8f3; }
+.seta { color: #c9bba8; font-size: 26px; line-height: 1; }
+.marca.ok {
+  display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%;
+  background: #2bb673; color: #fff; font-size: 15px; font-weight: 700; flex-shrink: 0;
+}
+.marca.meu { font-size: 13px; font-weight: 700; color: var(--verde); background: #dff1e6; padding: 5px 10px; border-radius: 999px; }
+#progresso { margin: 14px 0 0; }
+
+/* Resultado */
+.resultado .ola { font-size: 22px; margin: 4px 0 2px; }
+.roleta {
+  margin: 18px auto 6px; min-height: 92px; display: grid; place-items: center; padding: 10px 16px;
+  border-radius: 16px; border: 2px dashed var(--dourado); background: var(--creme-2);
+  font-family: "Fraunces", Georgia, serif; font-size: 32px; font-weight: 700;
+  transition: background .3s, color .3s, border-color .3s;
+}
+.roleta.revelado {
+  background: linear-gradient(135deg, var(--vermelho), var(--vermelho-escuro));
+  border: 2px solid var(--dourado); color: #fff;
+  animation: estourar .5s cubic-bezier(.2, 1.6, .4, 1);
+}
+@keyframes estourar { 0% { transform: scale(.85); } 100% { transform: scale(1); } }
+.resultado .detalhes { text-align: left; }
+.aviso { margin: 18px 0; font-size: 15px; color: var(--suave); }
+
+/* Botões */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  border: 0; border-radius: 12px; padding: 13px 20px; font-weight: 600; font-size: 16px;
+  text-decoration: none; transition: transform .1s, background .15s, opacity .15s;
+}
+.btn:active { transform: scale(.98); }
+.btn:disabled { opacity: .55; cursor: wait; }
+.btn-verde { background: var(--verde); color: #fff; }
+.btn-verde:hover { background: var(--verde-escuro); }
+.btn-vermelho { background: var(--vermelho); color: #fff; }
+.btn-vermelho:hover { background: var(--vermelho-escuro); }
+.btn-claro { background: var(--creme-2); color: var(--texto); border: 1px solid var(--borda); }
+.btn-claro:hover { background: #efe4d3; }
+.btn-g { width: 100%; padding: 17px; font-size: 18px; }
+.btn-bloco { width: 100%; }
+.btn-p { padding: 8px 14px; font-size: 14px; }
+.btn-mini {
+  border: 1px solid var(--borda); background: #fff; border-radius: 999px;
+  padding: 6px 11px; font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.btn-mini:hover { background: var(--creme-2); }
+.btn-mini.tem { background: #fdecec; border-color: #f3c6c6; color: var(--vermelho); }
+.btn-x {
+  width: 32px; height: 32px; flex-shrink: 0; border-radius: 50%; border: 0; background: transparent;
+  font-size: 22px; line-height: 1; color: #b3a89d;
+}
+.btn-x:hover { background: #fdecec; color: var(--vermelho); }
+
+/* Formulários */
+label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 12px; color: #4a4038; }
+input[type="text"], input[type="number"], input[type="password"] {
+  display: block; width: 100%; margin-top: 6px; padding: 12px 14px; font-size: 16px; font-weight: 400;
+  border: 1px solid var(--borda); border-radius: 12px; background: #fff; transition: border-color .15s, box-shadow .15s;
+}
+input:focus { outline: none; border-color: var(--verde); box-shadow: 0 0 0 3px rgba(31, 122, 77, .15); }
+.linha { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.linha-add { display: flex; gap: 8px; margin-bottom: 12px; }
+.linha-add input { margin-top: 0; }
+.check { display: flex; align-items: center; gap: 10px; font-weight: 500; margin: 10px 0; cursor: pointer; }
+.check input { width: 20px; height: 20px; accent-color: var(--verde); flex-shrink: 0; }
+
+/* Painel */
+.barra-org { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.selo { background: var(--dourado); color: #3a2a06; font-weight: 700; font-size: 13px; padding: 6px 12px; border-radius: 999px; text-transform: uppercase; letter-spacing: .05em; }
+.contador { background: var(--creme-2); border: 1px solid var(--borda); font-family: "Inter", sans-serif; font-size: 13px; padding: 2px 9px; border-radius: 999px; }
+
+.lista-org, .lista-controle { list-style: none; margin: 0 0 8px; padding: 0; }
+.item-org, .item-controle { border: 1px solid var(--borda); background: #fff; border-radius: 12px; margin-bottom: 8px; }
+.item-org.aberto { border-color: #d9c7aa; box-shadow: 0 4px 14px rgba(0, 0, 0, .06); }
+.item-topo { display: flex; align-items: center; gap: 8px; padding: 9px 8px 9px 14px; }
+.item-topo .nome, .controle-nome .nome { flex: 1; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vazio { text-align: center; color: var(--suave); padding: 18px; border: 1px dashed var(--borda); border-radius: 12px; }
+.chips { padding: 4px 14px 14px; border-top: 1px dashed var(--borda); }
+.chips p { margin: 10px 0 8px; }
+.chips-lista { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { border: 1px solid var(--borda); background: var(--creme); border-radius: 999px; padding: 7px 12px; font-size: 14px; font-weight: 500; }
+.chip:hover { border-color: #d9c7aa; }
+.chip.on { background: var(--vermelho); border-color: var(--vermelho); color: #fff; }
+.chip.on::before { content: "🚫 "; }
+
+.linha-botoes { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 14px; }
+.linha-botoes .btn { flex: 1 1 auto; padding: 10px 14px; font-size: 14px; }
+.btn-whats { background: #25d366; color: #fff; }
+.btn-whats:hover { background: #1fb457; }
+.item-controle { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 10px 10px 14px; }
+.controle-nome { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.par { font-size: 14px; color: var(--vermelho); font-weight: 600; margin-top: 2px; }
+.controle-acoes { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.tag { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 999px; background: var(--creme-2); color: var(--suave); }
+.tag.ok { background: #dff1e6; color: var(--verde); }
+.aviso-pares { background: #fff4d6; border: 1px solid #f1d98f; color: #6b5310; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin-bottom: 12px; }
+
+/* Modais */
+.modal {
+  position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
+  padding: 20px; background: rgba(6, 18, 14, .62); backdrop-filter: blur(3px);
+  opacity: 0; pointer-events: none; transition: opacity .2s;
+}
+.modal.aberto { opacity: 1; pointer-events: auto; }
+.modal-caixa {
+  width: 100%; max-width: 420px; background: var(--creme); border-radius: 20px; padding: 26px 22px 20px;
+  box-shadow: var(--sombra); transform: translateY(12px) scale(.98); transition: transform .2s;
+}
+.modal.aberto .modal-caixa { transform: none; }
+.modal-caixa h3 { margin: 0 0 8px; font-family: "Fraunces", Georgia, serif; font-size: 24px; }
+.modal-caixa p { margin: 0 0 18px; color: var(--suave); line-height: 1.5; }
+.modal-caixa .btn + .btn, .modal-caixa .btn + .link-voltar { margin-top: 10px; }
+.link-voltar { display: block; width: 100%; background: none; border: 0; color: var(--suave); padding: 10px; font-size: 15px; }
+.link-voltar:hover { color: var(--texto); }
+.erro-senha { color: var(--vermelho); font-size: 14px; min-height: 20px; margin: 6px 0 10px; font-weight: 600; }
+.tremer { animation: tremer .4s; }
+@keyframes tremer { 20%, 60% { transform: translateX(-8px); } 40%, 80% { transform: translateX(8px); } }
+
+/* Toast */
+.toast {
+  position: fixed; left: 50%; bottom: 24px; z-index: 60; max-width: calc(100% - 32px);
+  transform: translate(-50%, 140%); background: #1d1915; color: #fff; padding: 13px 18px;
+  border-radius: 12px; font-size: 15px; font-weight: 500; box-shadow: var(--sombra);
+  transition: transform .3s ease; text-align: center;
+}
+.toast.mostrar { transform: translate(-50%, 0); }
+.toast.erro { background: var(--vermelho-escuro); }
+.toast.sucesso { background: var(--verde-escuro); }
+
+/* Carregando */
+.spinner { width: 38px; height: 38px; margin: 10px auto 14px; border-radius: 50%; border: 4px solid var(--borda); border-top-color: var(--vermelho); animation: girar 1s linear infinite; }
+@keyframes girar { to { transform: rotate(360deg); } }
+
+/* Neve e confete */
+#neve { position: fixed; inset: 0; pointer-events: none; z-index: 1; overflow: hidden; }
+.floco { position: absolute; top: -20px; color: #fff; animation: cair linear infinite; }
+@keyframes cair { to { transform: translate(var(--desvio), 110vh); } }
+#confete { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 70; }
+
+@media (max-width: 420px) {
+  .detalhes, .linha { grid-template-columns: 1fr; }
+  .nome-item { font-size: 18px; padding: 16px; }
+  .cartao { padding: 20px 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+
+<!-- =====================================================================
+     3) HTML
+     ===================================================================== -->
+<body>
+<div id="neve" aria-hidden="true"></div>
+<canvas id="confete" aria-hidden="true"></canvas>
+
+<main class="app">
+  <header class="topo">
+    <button id="arvore" class="arvore" type="button" aria-label="Árvore de Natal">🎄</button>
+    <h1>Amigo Secreto em Família</h1>
+  </header>
+
+  <!-- Carregando -->
+  <section id="tela-carregando" class="tela ativa">
+    <div class="cartao centro">
+      <div class="spinner"></div>
+      <p class="suave">Carregando...</p>
+    </div>
+  </section>
+
+  <!-- Erro -->
+  <section id="tela-erro" class="tela">
+    <div class="cartao centro">
+      <div class="icone-grande">⚠️</div>
+      <p id="msgErro"></p>
+    </div>
+  </section>
+
+  <!-- Tela pública -->
+  <section id="tela-publico" class="tela">
+    <div id="semSorteio" class="cartao centro oculto">
+      <div class="icone-grande">🎁</div>
+      <h2>O sorteio ainda não foi feito</h2>
+      <p class="suave">Assim que o organizador realizar o sorteio, os nomes vão aparecer aqui.</p>
+    </div>
+
+    <div id="comSorteio" class="oculto">
+      <div class="cartao">
+        <h2 id="tituloSorteio"></h2>
+        <div class="detalhes">
+          <div><span>Troca de presentes</span><strong id="dataSorteio"></strong></div>
+          <div><span>Valor do presente</span><strong id="orcamentoSorteio"></strong></div>
+        </div>
+      </div>
+
+      <div class="cartao">
+        <h3>Quem é você?</h3>
+        <p class="suave">Toque no seu nome para descobrir quem você tirou.</p>
+        <ul id="listaNomes" class="lista-nomes"></ul>
+        <p id="progresso" class="suave pequeno centro"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Resultado -->
+  <section id="tela-resultado" class="tela">
+    <div class="cartao centro resultado">
+      <p class="ola">Olá, <strong id="resNome"></strong>! 👋</p>
+      <p class="suave" style="margin:0">Seu amigo secreto é...</p>
+      <div id="roleta" class="roleta"><span id="resAmigo"></span></div>
+      <div id="resDetalhes" class="oculto">
+        <div class="detalhes">
+          <div><span>Troca de presentes</span><strong id="resData"></strong></div>
+          <div><span>Valor do presente</span><strong id="resOrcamento"></strong></div>
+        </div>
+        <p class="aviso">🤫 Guarde segredo! Se precisar lembrar, tire um print.<br>Esse nome agora só abre neste aparelho.</p>
+      </div>
+      <button id="btnVoltar" class="btn btn-claro btn-bloco" type="button">Voltar para a lista</button>
+    </div>
+  </section>
+
+  <!-- Modo organizador -->
+  <section id="tela-organizador" class="tela">
+    <div class="barra-org">
+      <span class="selo">Modo organizador</span>
+      <button id="btnSair" class="btn btn-claro btn-p" type="button">Sair</button>
+    </div>
+
+    <div class="cartao">
+      <h3>1. Detalhes</h3>
+      <label>Nome do grupo
+        <input id="cfgTitulo" type="text" maxlength="60" autocomplete="off">
+      </label>
+      <div class="linha">
+        <label>Ano
+          <input id="cfgAno" type="number" min="2000" max="2999" inputmode="numeric">
+        </label>
+        <label>Valor do presente (R$)
+          <input id="cfgOrcamento" type="number" min="0" step="1" inputmode="numeric">
+        </label>
+      </div>
+      <p class="suave pequeno" style="margin:0">A troca será em <strong id="cfgDataTexto"></strong>, véspera de Natal.</p>
+    </div>
+
+    <div class="cartao">
+      <h3>2. Participantes <span id="contParticipantes" class="contador">0</span></h3>
+      <form id="formNome" class="linha-add" autocomplete="off">
+        <input id="inputNome" type="text" maxlength="40" placeholder="Digite um nome e toque em Adicionar">
+        <button class="btn btn-verde" type="submit">Adicionar</button>
+      </form>
+      <ul id="listaOrg" class="lista-org"></ul>
+      <p class="suave pequeno">Toque em <strong>🚫 exclusões</strong> para escolher quem a pessoa <strong>não pode</strong> tirar.</p>
+      <label class="check"><input id="cfgReciproca" type="checkbox"> Exclusões valem nos dois sentidos</label>
+      <label class="check"><input id="cfgMutuo" type="checkbox"> Evitar troca mútua (A tira B e B tira A)</label>
+      <p id="statusSalvo" class="pequeno suave" style="margin:8px 0 0"></p>
+    </div>
+
+    <div class="cartao">
+      <h3>3. Sorteio</h3>
+      <p class="suave">Ao sortear, o sorteio anterior é apagado e substituído pelo novo.</p>
+      <button id="btnSortear" class="btn btn-vermelho btn-g" type="button">🎲 Realizar sorteio</button>
+    </div>
+
+    <div id="cartaoControle" class="cartao oculto">
+      <h3>4. Controle</h3>
+      <p id="resumoControle" class="suave"></p>
+      <div class="linha-botoes">
+        <button id="btnCopiarLink" class="btn btn-claro" type="button">🔗 Copiar link</button>
+        <a id="btnWhats" class="btn btn-whats" target="_blank" rel="noopener">Enviar no WhatsApp</a>
+        <button id="btnPares" class="btn btn-claro" type="button">👀 Mostrar emparelhamentos</button>
+      </div>
+      <div id="avisoPares" class="aviso-pares oculto">🤫 Cuidado para ninguém estar olhando a sua tela.</div>
+      <ul id="listaControle" class="lista-controle"></ul>
+    </div>
+  </section>
+</main>
+
+<!-- Modal: confirmar participante -->
+<div id="modalConfirmar" class="modal" role="dialog" aria-modal="true">
+  <div class="modal-caixa">
+    <h3>Confirme que é você</h3>
+    <p>Depois de aberto, esse nome só poderá ser visto neste aparelho. Se você abrir o nome de outra pessoa, o sorteio terá que ser refeito.</p>
+    <button id="btnEuSou" class="btn btn-verde btn-g" type="button">Eu sou <span id="confirmarNome"></span></button>
+    <button class="link-voltar" type="button" data-fechar>Voltar</button>
+  </div>
+</div>
+
+<!-- Modal: senha do organizador -->
+<div id="modalSenha" class="modal" role="dialog" aria-modal="true">
+  <div class="modal-caixa">
+    <h3>🔐 Modo organizador</h3>
+    <form id="formSenha">
+      <input id="inputSenha" type="password" placeholder="Senha" autocomplete="current-password">
+      <p id="erroSenha" class="erro-senha"></p>
+      <button id="btnEntrar" class="btn btn-verde btn-g" type="submit">Entrar</button>
+      <button class="link-voltar" type="button" data-fechar>Cancelar</button>
+    </form>
+  </div>
+</div>
+
+<!-- Modal: pergunta genérica -->
+<div id="modalPergunta" class="modal" role="dialog" aria-modal="true">
+  <div class="modal-caixa">
+    <h3>Tem certeza?</h3>
+    <p id="perguntaTexto"></p>
+    <button id="perguntaOk" class="btn btn-vermelho btn-g" type="button">Confirmar</button>
+    <button class="link-voltar" type="button" data-fechar>Cancelar</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
