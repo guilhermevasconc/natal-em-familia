@@ -50,6 +50,18 @@ const $$ = (s) => document.querySelectorAll(s);
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const novoId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const moeda = (v) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const moedaCurta = (v) => {
+  const n = Number(v || 0), casas = Number.isInteger(n) ? 0 : 2;
+  return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL", minimumFractionDigits: casas, maximumFractionDigits: casas });
+};
+function faixaValor(o) {
+  const min = Number(o.orcamentoMin ?? 0);
+  const max = Number(o.orcamentoMax ?? o.orcamento ?? 0);
+  if (min > 0 && max > min) return `${moedaCurta(min)} - ${moedaCurta(max)}`;
+  if (max > 0) return min === max ? moedaCurta(max) : `Até ${moedaCurta(max)}`;
+  if (min > 0) return `A partir de ${moedaCurta(min)}`;
+  return "A combinar";
+}
 const ordenarNomes = (lista) => [...lista].sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
 const embaralhar = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -186,7 +198,7 @@ function renderPublico() {
 
   $("#tituloSorteio").textContent = s.titulo;
   $("#dataSorteio").textContent = dataNatal(s.ano);
-  $("#orcamentoSorteio").textContent = moeda(s.orcamento);
+  $("#orcamentoSorteio").textContent = faixaValor(s);
 
   let vistos = 0;
   $("#listaNomes").innerHTML = ordenarNomes(s.participantes).map((p) => {
@@ -250,7 +262,7 @@ function mostrarResultado(nome, amigo) {
   mostrarTela("resultado");
   $("#resNome").textContent = nome;
   $("#resData").textContent = dataNatal(s.ano);
-  $("#resOrcamento").textContent = moeda(s.orcamento);
+  $("#resOrcamento").textContent = faixaValor(s);
   const caixa = $("#roleta"), alvo = $("#resAmigo");
   caixa.classList.remove("revelado");
   $("#resDetalhes").classList.add("oculto");
@@ -313,16 +325,19 @@ $("#formSenha").addEventListener("submit", async (e) => {
 });
 
 async function abrirPainel() {
-  const base = { titulo: "", ano: anoPadrao(), orcamento: 100, participantes: [], exclusoes: {}, reciproca: true, evitarMutuo: false };
+  const base = { titulo: "", ano: anoPadrao(), orcamentoMin: 50, orcamentoMax: 100, participantes: [], exclusoes: {}, reciproca: true, evitarMutuo: false };
   const snap = await getDoc(doc(db, "rascunho", "atual"));
   let r;
   if (snap.exists()) {
-    r = { ...base, ...snap.data() };
+    const dados = snap.data();
+    r = { ...base, ...dados };
+    // Compatibilidade com o formato antigo (um valor só)
+    if (dados.orcamentoMax === undefined && dados.orcamento !== undefined) r.orcamentoMax = dados.orcamento;
   } else {
     r = base;
     if (estado.sorteio && estado.sorteio.participantes) {
       r.participantes = estado.sorteio.participantes.map((p) => ({ id: p.id, nome: p.nome }));
-      r.orcamento = estado.sorteio.orcamento ?? 100;
+      r.orcamentoMax = estado.sorteio.orcamentoMax ?? estado.sorteio.orcamento ?? 100;
     }
   }
   // Reaproveitamento em anos seguintes: atualiza o ano automaticamente
@@ -365,7 +380,8 @@ function preencherConfig() {
   $("#cfgTitulo").value = r.titulo || "";
   $("#cfgTitulo").placeholder = `Amigo Secreto ${r.ano}`;
   $("#cfgAno").value = r.ano;
-  $("#cfgOrcamento").value = r.orcamento;
+  $("#cfgOrcamentoMin").value = r.orcamentoMin;
+  $("#cfgOrcamentoMax").value = r.orcamentoMax;
   $("#cfgReciproca").checked = !!r.reciproca;
   $("#cfgMutuo").checked = !!r.evitarMutuo;
   $("#cfgDataTexto").textContent = dataNatal(r.ano);
@@ -380,7 +396,8 @@ $("#cfgAno").addEventListener("input", (e) => {
   $("#cfgTitulo").placeholder = `Amigo Secreto ${ano}`;
   agendarSalvar();
 });
-$("#cfgOrcamento").addEventListener("input", (e) => { estado.rascunho.orcamento = Math.max(0, Number(e.target.value) || 0); agendarSalvar(); });
+$("#cfgOrcamentoMin").addEventListener("input", (e) => { estado.rascunho.orcamentoMin = Math.max(0, Number(e.target.value) || 0); agendarSalvar(); });
+$("#cfgOrcamentoMax").addEventListener("input", (e) => { estado.rascunho.orcamentoMax = Math.max(0, Number(e.target.value) || 0); agendarSalvar(); });
 $("#cfgReciproca").addEventListener("change", (e) => { estado.rascunho.reciproca = e.target.checked; agendarSalvar(); });
 $("#cfgMutuo").addEventListener("change", (e) => { estado.rascunho.evitarMutuo = e.target.checked; agendarSalvar(); });
 
@@ -398,12 +415,22 @@ async function salvarRascunho() {
     await setDoc(doc(db, "rascunho", "atual"), {
       titulo: r.titulo || "",
       ano: Number(r.ano),
-      orcamento: Number(r.orcamento) || 0,
+      orcamentoMin: Number(r.orcamentoMin) || 0,
+      orcamentoMax: Number(r.orcamentoMax) || 0,
       participantes: r.participantes,
       exclusoes: r.exclusoes,
       reciproca: !!r.reciproca,
       evitarMutuo: !!r.evitarMutuo
     });
+    // Se já existe sorteio, atualiza também o que a família vê (sem refazer o sorteio)
+    if (estado.sorteio && estado.sorteio.participantes && estado.sorteio.participantes.length) {
+      await setDoc(doc(db, "sorteio", "atual"), {
+        titulo: tituloDe(r),
+        ano: Number(r.ano),
+        orcamentoMin: Number(r.orcamentoMin) || 0,
+        orcamentoMax: Number(r.orcamentoMax) || 0
+      }, { merge: true });
+    }
     estado.pendente = false;
     $("#statusSalvo").textContent = "✓ Alterações salvas";
   } catch (e) {
@@ -524,6 +551,7 @@ function sortear(ids, exclusoes, evitarMutuo) {
 $("#btnSortear").addEventListener("click", async () => {
   const r = estado.rascunho;
   if (r.participantes.length < 3) return toast("Adicione pelo menos 3 participantes.", "erro");
+  if (Number(r.orcamentoMin) > Number(r.orcamentoMax)) return toast("O valor mínimo não pode ser maior que o máximo.", "erro");
 
   const jaExiste = estado.sorteio && estado.sorteio.participantes && estado.sorteio.participantes.length;
   const ok = await confirmar(
@@ -559,12 +587,14 @@ $("#btnSortear").addEventListener("click", async () => {
     batch.set(doc(db, "sorteio", "atual"), {
       titulo: tituloDe(r),
       ano: Number(r.ano),
-      orcamento: Number(r.orcamento) || 0,
+      orcamentoMin: Number(r.orcamentoMin) || 0,
+      orcamentoMax: Number(r.orcamentoMax) || 0,
       participantes: r.participantes.map((p) => ({ id: p.id, nome: p.nome })),
       sorteadoEm: serverTimestamp()
     });
     batch.set(doc(db, "rascunho", "atual"), {
-      titulo: r.titulo || "", ano: Number(r.ano), orcamento: Number(r.orcamento) || 0,
+      titulo: r.titulo || "", ano: Number(r.ano),
+      orcamentoMin: Number(r.orcamentoMin) || 0, orcamentoMax: Number(r.orcamentoMax) || 0,
       participantes: r.participantes, exclusoes: r.exclusoes,
       reciproca: !!r.reciproca, evitarMutuo: !!r.evitarMutuo
     });
@@ -1098,12 +1128,15 @@ input:focus { outline: none; border-color: var(--verde); box-shadow: 0 0 0 3px r
       <label>Nome do grupo
         <input id="cfgTitulo" type="text" maxlength="60" autocomplete="off">
       </label>
+      <label>Ano
+        <input id="cfgAno" type="number" min="2000" max="2999" inputmode="numeric">
+      </label>
       <div class="linha">
-        <label>Ano
-          <input id="cfgAno" type="number" min="2000" max="2999" inputmode="numeric">
+        <label>Valor mínimo (R$)
+          <input id="cfgOrcamentoMin" type="number" min="0" step="1" inputmode="numeric">
         </label>
-        <label>Valor do presente (R$)
-          <input id="cfgOrcamento" type="number" min="0" step="1" inputmode="numeric">
+        <label>Valor máximo (R$)
+          <input id="cfgOrcamentoMax" type="number" min="0" step="1" inputmode="numeric">
         </label>
       </div>
       <p class="suave pequeno" style="margin:0">A troca será em <strong id="cfgDataTexto"></strong>, véspera de Natal.</p>
