@@ -15,7 +15,8 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  getFirestore, doc, getDoc, setDoc, deleteDoc, getDocs, collection,
+    initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  doc, getDoc, setDoc, deleteDoc, getDocs, collection,
   onSnapshot, runTransaction, writeBatch, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
@@ -129,7 +130,10 @@ function erroFatal(msg) { $("#msgErro").innerHTML = msg; mostrarTela("erro"); }
 /* ============================ INÍCIO ============================ */
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db = getFirestore(app);
+const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+  experimentalAutoDetectLongPolling: true
+});
 
 if (firebaseConfig.apiKey.startsWith("COLE")) {
   erroFatal("Falta configurar o Firebase.<br><span class='suave'>Cole os dados do seu projeto no início do código.</span>");
@@ -141,6 +145,16 @@ if (firebaseConfig.apiKey.startsWith("COLE")) {
     console.error(e);
     erroFatal(`Não foi possível conectar.<br><span class='suave'>Verifique se o login <strong>Anônimo</strong> está ativado no Firebase Authentication.<br><small>Código: ${esc(e.code || e.message)}</small></span>`);
   });
+
+  // Se passar de 8 segundos carregando, oferece botão para tentar de novo
+  setTimeout(() => {
+    if (telaAtual === "carregando") {
+      erroFatal(`Está demorando mais que o normal.<br><span class='suave'>Verifique sua internet e tente de novo.</span><br><br><button class="btn btn-verde" type="button" onclick="location.reload()">🔄 Tentar de novo</button>`);
+    }
+  }, 8000);
+
+  // Celular "acordando" a página antiga da memória: recarrega para reconectar
+  window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 }
 
 function escutarDados() {
@@ -157,7 +171,7 @@ function escutarDados() {
 }
 
 function atualizarTudo() {
-  if (telaAtual === "carregando") mostrarTela("publico");
+  if (telaAtual === "carregando" || telaAtual === "erro") mostrarTela("publico");
   renderPublico();
   if (estado.admin) renderControle();
 }
@@ -613,6 +627,7 @@ function renderControle() {
         ${estado.mostrarPares ? `<span class="par">🎁 ${esc(par ? par.para : "...")}</span>` : ""}
       </div>
       <div class="controle-acoes">
+        ${estado.mostrarPares ? `<button class="btn-mini" data-trocar="${esc(p.id)}" title="Sortear de novo só este nome">🔁</button>` : ""}
         ${st.visto
           ? `<span class="tag ok">✓ Viu</span><button class="btn-mini" data-liberar="${esc(p.id)}" data-nome="${esc(p.nome)}">Liberar</button>`
           : `<span class="tag">Pendente</span>`}
@@ -621,7 +636,52 @@ function renderControle() {
   }).join("");
 }
 
+async function ressortearUm(id) {
+  const s = estado.sorteio;
+  const nomePor = Object.fromEntries(s.participantes.map((p) => [p.id, p.nome]));
+  const mapa = {};
+  s.participantes.forEach((p) => { if (estado.pares[p.id]) mapa[p.id] = estado.pares[p.id].paraId; });
+  if (Object.keys(mapa).length !== s.participantes.length) return toast("Aguarde os emparelhamentos carregarem.", "erro");
+
+  const exc = (estado.rascunho && estado.rascunho.exclusoes) || {};
+  const mutuo = !!(estado.rascunho && estado.rascunho.evitarMutuo);
+  const valido = (m, p) => m[p] !== p && !(exc[p] || []).includes(m[p]) && !(mutuo && m[m[p]] === p);
+
+  // Troca o amigo desta pessoa com o de outra pessoa que ainda NÃO viu o resultado
+  const candidatos = embaralhar(s.participantes.map((p) => p.id).filter((b) => b !== id && !estado.status[b]?.visto));
+  let outro = null;
+  for (const b of candidatos) {
+    const m = { ...mapa, [id]: mapa[b], [b]: mapa[id] };
+    if (valido(m, id) && valido(m, b)) { outro = b; break; }
+  }
+  if (!outro) return toast(`Não há outra opção válida para ${nomePor[id]} sem mexer em quem já viu o resultado.`, "erro");
+
+  const novoDeId = mapa[outro];
+  const novoDeOutro = mapa[id];
+  const jaViu = estado.status[id]?.visto;
+  const ok = await confirmar(
+    `<strong>${esc(nomePor[id])}</strong> passa a tirar <strong>${esc(nomePor[novoDeId])}</strong>.<br>` +
+    `Para fechar o sorteio, <strong>${esc(nomePor[outro])}</strong> passa a tirar <strong>${esc(nomePor[novoDeOutro])}</strong>.` +
+    (jaViu ? `<br><br>⚠ ${esc(nomePor[id])} já tinha visto o resultado antigo. Peça para tocar no nome de novo para ver o novo.` : ""),
+    "🔁 Trocar"
+  );
+  if (!ok) return;
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "pares", id), { para: nomePor[novoDeId], paraId: novoDeId });
+    batch.update(doc(db, "pares", outro), { para: nomePor[novoDeOutro], paraId: novoDeOutro });
+    await batch.commit();
+    toast(`${nomePor[id]} foi sorteado(a) de novo.`, "sucesso");
+  } catch (err) {
+    console.error(err);
+    toast("Não foi possível trocar. Tente de novo.", "erro");
+  }
+}
+
 $("#listaControle").addEventListener("click", async (e) => {
+  const t = e.target.closest("button[data-trocar]");
+  if (t) return ressortearUm(t.dataset.trocar);
   const b = e.target.closest("button[data-liberar]");
   if (!b) return;
   const ok = await confirmar(`Liberar <strong>${esc(b.dataset.nome)}</strong> para abrir de novo?<br><br>O nome volta a ficar disponível na lista e poderá ser aberto em qualquer aparelho.`, "Liberar");
@@ -923,12 +983,13 @@ input:focus { outline: none; border-color: var(--verde); box-shadow: 0 0 0 3px r
 
 /* Toast */
 .toast {
-  position: fixed; left: 50%; bottom: 24px; z-index: 60; max-width: calc(100% - 32px);
-  transform: translate(-50%, 140%); background: #1d1915; color: #fff; padding: 13px 18px;
+  position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); z-index: 60; max-width: calc(100% - 32px);
+  transform: translate(-50%, calc(100% + 60px)); background: #1d1915; color: #fff; padding: 13px 18px;
   border-radius: 12px; font-size: 15px; font-weight: 500; box-shadow: var(--sombra);
-  transition: transform .3s ease; text-align: center;
+  transition: transform .3s ease, opacity .3s ease, visibility .3s; text-align: center;
+  opacity: 0; visibility: hidden; pointer-events: none;
 }
-.toast.mostrar { transform: translate(-50%, 0); }
+.toast.mostrar { transform: translate(-50%, 0); opacity: 1; visibility: visible; }
 .toast.erro { background: var(--vermelho-escuro); }
 .toast.sucesso { background: var(--verde-escuro); }
 
