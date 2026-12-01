@@ -13,9 +13,12 @@
      ===================================================================== -->
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-    initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  initializeAuth, browserLocalPersistence, indexedDBLocalPersistence,
+  signInAnonymously, onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {
+  initializeFirestore, memoryLocalCache,
   doc, getDoc, setDoc, deleteDoc, getDocs, collection,
   onSnapshot, runTransaction, writeBatch, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
@@ -141,9 +144,11 @@ function erroFatal(msg) { $("#msgErro").innerHTML = msg; mostrarTela("erro"); }
 
 /* ============================ INÍCIO ============================ */
 const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+// Login guardado primeiro no localStorage (mais estável no iPhone) e, se falhar, no IndexedDB
+const auth = initializeAuth(app, { persistence: [browserLocalPersistence, indexedDBLocalPersistence] });
+// Cache só em memória: o cache em disco (IndexedDB) do Safari do iPhone é instável
 const db = initializeFirestore(app, {
-  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+  localCache: memoryLocalCache(),
   experimentalAutoDetectLongPolling: true
 });
 
@@ -237,21 +242,50 @@ async function revelar(p) {
   if (estado.ocupado) return;
   estado.ocupado = true;
   const ref = doc(db, "status", p.id);
+  const espera = (ms) => new Promise((r) => setTimeout(r, ms));
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists()) throw new Error("inexistente");
-      const d = snap.data();
-      if (d.visto && d.dono !== estado.uid) throw new Error("ja-visto");
-      if (!d.visto) tx.update(ref, { visto: true, dono: estado.uid, vistoEm: serverTimestamp() });
-    });
-    const par = await getDoc(doc(db, "pares", p.id));
-    if (!par.exists()) throw new Error("inexistente");
-    mostrarResultado(p.nome, par.data().para);
+    // 1) Marca o nome como seu (até 3 tentativas)
+    let marcado = false, ultimoErro = null;
+    for (let i = 0; i < 3 && !marcado; i++) {
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) throw new Error("inexistente");
+          const d = snap.data();
+          if (d.visto && d.dono !== estado.uid) throw new Error("ja-visto");
+          if (!d.visto) tx.update(ref, { visto: true, dono: estado.uid, vistoEm: serverTimestamp() });
+        });
+        marcado = true;
+      } catch (err) {
+        if (err.message === "ja-visto" || err.message === "inexistente") throw err;
+        ultimoErro = err;
+        // A gravação pode ter funcionado mesmo com erro na resposta: confere no servidor
+        try {
+          const atual = await getDoc(ref);
+          if (atual.exists() && atual.data().dono === estado.uid) marcado = true;
+        } catch (e2) { console.warn(e2); }
+        if (!marcado) await espera(800);
+      }
+    }
+    if (!marcado) throw ultimoErro;
+
+    // 2) Busca o amigo secreto (até 3 tentativas)
+    let par = null;
+    for (let i = 0; i < 3 && !par; i++) {
+      try {
+        const snapPar = await getDoc(doc(db, "pares", p.id));
+        if (!snapPar.exists()) throw new Error("inexistente");
+        par = snapPar.data();
+      } catch (err) {
+        if (i === 2) throw err;
+        await espera(800);
+      }
+    }
+    mostrarResultado(p.nome, par.para);
   } catch (e) {
     console.error(e);
-    if (e.message === "ja-visto" || e.code === "permission-denied") toast("Esse nome já foi aberto em outro aparelho. Fale com o organizador.", "erro");
-    else toast("Não foi possível abrir agora. Tente de novo.", "erro");
+    if (e.message === "ja-visto") toast("Esse nome já foi aberto em outro aparelho. Fale com o organizador.", "erro");
+    else toast(`Não foi possível abrir agora. Tente de novo. (${e.code || e.message})`, "erro");
   } finally {
     estado.ocupado = false;
   }
